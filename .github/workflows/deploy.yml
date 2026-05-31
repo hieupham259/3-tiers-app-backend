@@ -1,0 +1,266 @@
+name: deploy
+
+# Branch-based environment isolation:
+#   push to "development" -> deploys to the development AWS account
+#   push to "production"  -> deploys to the production AWS account
+#
+# Required GitHub Environment configuration (one per branch):
+#   Environment name = branch name ("development" / "production")
+#   Variables:
+#     AWS_ACCOUNT_ID   - 12-digit account id for that environment
+#     AWS_REGION       - e.g. us-east-1
+#   Recommended protection rules on "production":
+#     - Required reviewers
+#     - Deployment branches: production only
+#
+# The OIDC role gha-backend-deploy (provisioned by the infra repo at
+# bootstrap/03-github-oidc-roles.yaml) is pre-authorized for:
+#   ECR push, ECS RegisterTaskDefinition / RunTask / UpdateService,
+#   PassRole on 3-tiers-app-* to ecs-tasks.amazonaws.com,
+#   SSM Get* on /3-tiers-app/*.
+
+on:
+  push:
+    branches: [development, production]
+  workflow_dispatch:
+    inputs:
+      skip_migration:
+        description: Skip running alembic upgrade head before service update
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  # Never run two deploys of the same environment in parallel; never cancel a
+  # deploy that is mid-flight (a half-applied task definition is recoverable,
+  # a cancelled run is harder to reason about).
+  group: deploy-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dev dependencies
+        run: pip install -e ".[dev]"
+
+      - name: Lint (ruff)
+        run: ruff check .
+
+      - name: Type check (mypy)
+        run: mypy app
+
+      - name: Unit tests (pytest, aiosqlite in-memory)
+        run: pytest
+
+  build:
+    name: build-and-push
+    needs: test
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref_name }}
+    outputs:
+      image_uri: ${{ steps.image.outputs.uri }}
+      image_tag: ${{ steps.image.outputs.tag }}
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      ECR_REPOSITORY: 3-tiers-app-backend-${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ env.AWS_ACCOUNT_ID }}:role/gha-backend-deploy
+          role-session-name: gha-backend-deploy-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Resolve image URI
+        id: image
+        # ECR is configured with image_tag_mutability = IMMUTABLE, so the tag
+        # must be unique per build. We use the short commit SHA (12 chars) so
+        # the image can be traced back to a single commit.
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_SHA::12}"
+          uri="${{ steps.ecr.outputs.registry }}/${ECR_REPOSITORY}:${tag}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "uri=${uri}" >> "$GITHUB_OUTPUT"
+          echo "Building ${uri}"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          # Fargate task definitions default to LINUX/X86_64. Pin the platform
+          # so a build from a non-amd64 host (e.g. Apple Silicon, Graviton
+          # runner) never produces an image the runtime cannot execute.
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.image.outputs.uri }}
+          provenance: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: deploy
+    needs: build
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref_name }}
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      ENVIRONMENT: ${{ github.ref_name }}
+      ECS_CLUSTER: ${{ github.ref_name }}-3-tiers-app
+      ECS_SERVICE: ${{ github.ref_name }}-backend
+      TASK_FAMILY: ${{ github.ref_name }}-backend
+      CONTAINER_NAME: backend
+      IMAGE_URI: ${{ needs.build.outputs.image_uri }}
+      IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
+      SKIP_MIGRATION: ${{ inputs.skip_migration || false }}
+    steps:
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ env.AWS_ACCOUNT_ID }}:role/gha-backend-deploy
+          role-session-name: gha-backend-deploy-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Register new task definition revision
+        id: register
+        # Take the current task definition, swap the image tag, strip the
+        # read-only fields the API rejects on register, and re-register. All
+        # other fields (env vars, secrets, IAM roles, log config, port
+        # mappings, health check) are inherited from the revision Terraform
+        # produced; this workflow only owns the image tag.
+        run: |
+          set -euo pipefail
+          current=$(aws ecs describe-task-definition \
+            --task-definition "${TASK_FAMILY}" \
+            --query "taskDefinition")
+          new=$(jq --arg img "${IMAGE_URI}" --arg name "${CONTAINER_NAME}" '
+            (.containerDefinitions[] | select(.name == $name) | .image) = $img
+            | del(
+                .taskDefinitionArn,
+                .revision,
+                .status,
+                .requiresAttributes,
+                .compatibilities,
+                .registeredAt,
+                .registeredBy,
+                .enableFaultInjection
+              )
+          ' <<<"${current}")
+          arn=$(aws ecs register-task-definition \
+            --cli-input-json "${new}" \
+            --query "taskDefinition.taskDefinitionArn" \
+            --output text)
+          echo "Registered ${arn}"
+          echo "arn=${arn}" >> "$GITHUB_OUTPUT"
+
+      - name: Capture service network configuration
+        id: netcfg
+        # Reuse the live service's awsvpcConfiguration (subnets, task SG,
+        # assignPublicIp) for the one-shot migration task. This keeps the
+        # migration task on the same network plane as the service, so the
+        # task SG's "RDS ingress from this SG" rule applies.
+        run: |
+          set -euo pipefail
+          aws ecs describe-services \
+            --cluster "${ECS_CLUSTER}" \
+            --services "${ECS_SERVICE}" \
+            --query "services[0].networkConfiguration" \
+            --output json > netcfg.json
+          test -s netcfg.json
+          echo "Network config captured."
+
+      - name: Run database migration (one-shot Fargate task)
+        if: ${{ env.SKIP_MIGRATION != 'true' }}
+        # Always run migration against the NEW image. If migration fails the
+        # deploy is aborted before the service is flipped, so the old code
+        # keeps running against the old schema.
+        run: |
+          set -euo pipefail
+          overrides=$(jq -n \
+            --arg name "${CONTAINER_NAME}" \
+            '{ containerOverrides: [{ name: $name, command: ["sh","-c","alembic upgrade head"] }] }')
+          task_arn=$(aws ecs run-task \
+            --cluster "${ECS_CLUSTER}" \
+            --task-definition "${{ steps.register.outputs.arn }}" \
+            --launch-type FARGATE \
+            --network-configuration "file://netcfg.json" \
+            --overrides "${overrides}" \
+            --started-by "gha-migration-${GITHUB_RUN_ID}" \
+            --query "tasks[0].taskArn" \
+            --output text)
+          test -n "${task_arn}" && test "${task_arn}" != "None"
+          task_id="${task_arn##*/}"
+          echo "Migration task: ${task_arn}"
+          echo "Logs: /ecs/${ENVIRONMENT}-backend  stream  ecs/${CONTAINER_NAME}/${task_id}"
+
+          aws ecs wait tasks-stopped --cluster "${ECS_CLUSTER}" --tasks "${task_arn}"
+
+          desc=$(aws ecs describe-tasks --cluster "${ECS_CLUSTER}" --tasks "${task_arn}")
+          exit_code=$(jq -r '.tasks[0].containers[0].exitCode // "null"' <<<"${desc}")
+          stop_reason=$(jq -r '.tasks[0].stoppedReason // "<unknown>"' <<<"${desc}")
+          echo "Migration exit code: ${exit_code}"
+          echo "Migration stoppedReason: ${stop_reason}"
+
+          if [ "${exit_code}" != "0" ]; then
+            echo "::error::Migration failed (exit ${exit_code}, reason: ${stop_reason}). Service NOT updated."
+            exit 1
+          fi
+          echo "Migration succeeded."
+
+      - name: Update ECS service to new task definition
+        run: |
+          set -euo pipefail
+          aws ecs update-service \
+            --cluster "${ECS_CLUSTER}" \
+            --service "${ECS_SERVICE}" \
+            --task-definition "${{ steps.register.outputs.arn }}" \
+            --force-new-deployment \
+            --query "service.deployments[0].{status:status,taskDef:taskDefinition}" \
+            --output table
+          echo "Waiting for service to reach steady state (this can take 3-6 minutes)..."
+          aws ecs wait services-stable \
+            --cluster "${ECS_CLUSTER}" \
+            --services "${ECS_SERVICE}"
+          aws ecs describe-services \
+            --cluster "${ECS_CLUSTER}" \
+            --services "${ECS_SERVICE}" \
+            --query "services[0].{desired:desiredCount,running:runningCount,pending:pendingCount,taskDef:taskDefinition}" \
+            --output table
+
+      - name: Deployment summary
+        run: |
+          {
+            echo "## Deployment summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Environment | \`${ENVIRONMENT}\` |"
+            echo "| Cluster | \`${ECS_CLUSTER}\` |"
+            echo "| Service | \`${ECS_SERVICE}\` |"
+            echo "| Image | \`${IMAGE_URI}\` |"
+            echo "| Task definition | \`${{ steps.register.outputs.arn }}\` |"
+            echo "| Migration | ${SKIP_MIGRATION:+skipped}${SKIP_MIGRATION:-applied} |"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,50 @@
+# Local development stack. Mirrors the ECS task definition's runtime contract:
+#   - container listens on 8080
+#   - DB_HOST and DB_CREDENTIALS env vars (DB_CREDENTIALS in Secrets Manager JSON shape)
+#   - /health and /ready endpoints exposed
+#
+# Bring up with: docker compose up --build
+# Run migrations: docker compose run --rm api alembic upgrade head
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: app_admin
+      POSTGRES_PASSWORD: app_admin_local
+      POSTGRES_DB: appdb
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app_admin -d appdb"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: local
+      LOG_LEVEL: INFO
+      DB_HOST: postgres:5432
+      DB_CREDENTIALS: '{"username":"app_admin","password":"app_admin_local","dbname":"appdb","port":5432}'
+    ports:
+      - "8080:8080"
+    # Run migrations on boot, then start uvicorn. Same image is reused for both
+    # so we keep the deployable artifact identical to what runs in ECS.
+    command:
+      - sh
+      - -c
+      - |
+        alembic upgrade head && \
+        uvicorn app.main:app --host 0.0.0.0 --port 8080 --proxy-headers --forwarded-allow-ips='*'
+
+volumes:
+  pgdata:
