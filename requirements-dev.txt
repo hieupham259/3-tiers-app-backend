@@ -1,0 +1,14 @@
+# Development / CI dependencies (lint, type-check, tests).
+#
+# Mirrors [project.optional-dependencies].dev in pyproject.toml. Pulls in the
+# runtime set first so a single command sets up a full dev environment.
+# All ranges ship cp311 + cp312 wheels (no compiler required).
+#
+# Install:  pip install -r requirements-dev.txt
+-r requirements.txt
+pytest>=8.3,<9.0
+pytest-asyncio>=0.24,<1.0
+pytest-cov>=6.0,<7.0
+ruff>=0.7,<1.0
+mypy>=1.13,<2.0
+aiosqlite>=0.20,<1.0

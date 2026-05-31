@@ -7,7 +7,7 @@ provisioned by [`../3-tiers-app-infrastructure`](../3-tiers-app-infrastructure).
 
 | Layer        | Choice                                        |
 |--------------|-----------------------------------------------|
-| Runtime      | Python 3.12                                   |
+| Runtime      | Python 3.11                                   |
 | Web          | FastAPI + Uvicorn (ASGI)                      |
 | ORM          | SQLAlchemy 2.x (async) on asyncpg             |
 | Migrations   | Alembic (sync, psycopg2)                      |
@@ -17,7 +17,7 @@ provisioned by [`../3-tiers-app-infrastructure`](../3-tiers-app-infrastructure).
 | Tests        | pytest + pytest-asyncio + httpx               |
 | Lint/format  | ruff                                          |
 | Type-check   | mypy (strict)                                 |
-| Container    | Distroless-ish python:3.12-slim, non-root     |
+| Container    | Distroless-ish python:3.11-slim, non-root     |
 
 ## Contract with the infrastructure repo
 
